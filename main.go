@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -31,6 +32,13 @@ func main() {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		os.Exit(runAPI(ctx, os.Args[2:]))
+	}
+
+	// Keep relative files beside the binary when a GUI/Finder launcher starts with CWD at "/".
+	if wd, err := os.Getwd(); err == nil && wd == string(filepath.Separator) {
+		if exe, err := os.Executable(); err == nil {
+			_ = os.Chdir(filepath.Dir(exe))
+		}
 	}
 
 	var (
@@ -489,9 +497,43 @@ func detectActiveVPNInterfaces() []string {
 		name := strings.ToLower(ifi.Name)
 		if strings.HasPrefix(name, "awg") || strings.HasPrefix(name, "wg") || strings.HasPrefix(name, "tun") {
 			active = append(active, ifi.Name)
+			continue
+		}
+		// macOS keeps system utun interfaces UP with link-local addresses; require a routable IP.
+		if strings.HasPrefix(name, "utun") && interfaceHasRoutableAddr(ifi) {
+			active = append(active, ifi.Name)
 		}
 	}
 	return active
+}
+
+func interfaceHasRoutableAddr(ifi net.Interface) bool {
+	addrs, err := ifi.Addrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if isRoutableInterfaceIP(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func isRoutableInterfaceIP(ip net.IP) bool {
+	return ip != nil &&
+		!ip.IsUnspecified() &&
+		!ip.IsLoopback() &&
+		!ip.IsLinkLocalUnicast() &&
+		!ip.IsLinkLocalMulticast() &&
+		!ip.IsMulticast()
 }
 
 func parseMark(s string) (uint32, error) {

@@ -313,6 +313,16 @@ pub fn call_api<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     let payload = req.map(serde_json::to_vec).transpose().map_err(|e| e.to_string())?;
     let bin = find_backend_bin();
     let mut cmd = Command::new(&bin);
+    if cfg!(not(test)) || std::env::var_os("WARPFORGE_TEST_DIR").is_none() {
+        let bin_name = if cfg!(windows) { "warpforge.exe" } else { "warpforge" };
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                if dir.join(bin_name) == bin {
+                    cmd.current_dir(dir);
+                }
+            }
+        }
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

@@ -30,6 +30,8 @@ pub fn install_cyrillic_fonts(ctx: &egui::Context) {
         "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Regular.ttf",
         "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/Supplemental/Courier New.ttf",
         "C:\\Windows\\Fonts\\consola.ttf",
     ]) {
         fonts.font_data.insert(

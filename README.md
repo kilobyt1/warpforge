@@ -27,7 +27,7 @@
 - **In-memory Smoke Test & current-route check:** verifies `cdn-cgi/trace` (`warp=on|plus`, region, handshake & trace RTT), plus separate DNS and HTTPS checks for YouTube, Telegram, Discord, Instagram, Gemini, Antigravity API, ChatGPT, and Claude inside `netstack` before exporting, alongside an optional non-tunnel `Current Network` trace check. Safe auto-numbering (`awg-warp-1.conf`, `-2`, ...) avoids overwriting existing profiles unless `--overwrite` / `Overwrite` is enabled.
 
 ## Download
-Prebuilt archives for `windows-amd64`, `windows-arm64`, `linux-amd64`, and `linux-arm64` are available on the [Releases page](https://github.com/kilobyt1/warpforge/releases/latest).
+Prebuilt archives for `macos-arm64` (Apple Silicon), `macos-amd64` (Intel), `windows-amd64`, `windows-arm64`, `linux-amd64`, and `linux-arm64` are available on the [Releases page](https://github.com/kilobyt1/warpforge/releases/latest).
 
 Extract the archive and keep `warpforge`, `warpforge-gui`, and `dns-providers.json` in the same folder.
 
@@ -61,6 +61,13 @@ On Windows PowerShell (inside the extracted folder):
 # or CLI:
 .\warpforge.exe
 ```
+
+On macOS (quick download without Gatekeeper quarantine):
+```bash
+mkdir -p warpforge && curl -fsSL https://github.com/kilobyt1/warpforge/releases/latest/download/warpforge-macos-arm64.tar.gz | tar -xz -C warpforge
+cd warpforge && ./warpforge-gui
+```
+*(For Intel Mac replace `arm64` with `amd64`. If downloaded via a browser, clear quarantine with `xattr -cr .` inside the extracted folder.)*
 
 If an active WireGuard/AmneziaWG tunnel with `fwmark` (for example `0xca6c`) is already running on Linux, pass `--bypass-mark` so probes bypass the active VPN directly:
 ```bash

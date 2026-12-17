@@ -27,7 +27,7 @@
 - **Финальный Smoke Test в памяти и проверка текущей сети:** проверяет `cdn-cgi/trace` (`warp=on|plus`, регион, время рукопожатия и trace), а также отдельно DNS и HTTPS для YouTube, Telegram, Discord, Instagram, Gemini, Antigravity API, ChatGPT и Claude прямо через выбранные `Endpoint + DNS` внутри `netstack`, плюс позволяет проверить текущую сеть без туннеля. При сохранении существующие `.conf` автоматически нумеруются (`awg-warp-1.conf`, `-2`, ...), чтобы не затирать рабочие профили без галочки `Перезаписывать` / `-overwrite`.
 
 ## Скачивание
-Готовые архивы под `windows-amd64`, `windows-arm64`, `linux-amd64` и `linux-arm64` лежат на странице [Releases](https://github.com/kilobyt1/warpforge/releases/latest).
+Готовые архивы под `macos-arm64` (Apple Silicon), `macos-amd64` (Intel), `windows-amd64`, `windows-arm64`, `linux-amd64` и `linux-arm64` лежат на странице [Releases](https://github.com/kilobyt1/warpforge/releases/latest).
 
 Распакуйте архив и держите `warpforge`, `warpforge-gui` и `dns-providers.json` в одной папке.
 
@@ -61,6 +61,13 @@ cd gui && cargo build --release && cp target/release/warpforge-gui ../
 # или CLI:
 .\warpforge.exe
 ```
+
+На macOS (быстрая загрузка без карантина Gatekeeper):
+```bash
+mkdir -p warpforge && curl -fsSL https://github.com/kilobyt1/warpforge/releases/latest/download/warpforge-macos-arm64.tar.gz | tar -xz -C warpforge
+cd warpforge && ./warpforge-gui
+```
+*(Для Intel Mac замените `arm64` на `amd64`. Если скачивали архив через браузер, снимите карантин в распакованной папке: `xattr -cr .`.)*
 
 Если на Linux уже включён активный WireGuard/AmneziaWG туннель с `fwmark` (например, `0xca6c`), чтобы скан шёл напрямую мимо него:
 ```bash

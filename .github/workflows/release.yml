@@ -47,6 +47,20 @@ jobs:
             rust_target: aarch64-pc-windows-msvc
             archive: warpforge-windows-arm64.zip
             ext: ".exe"
+          - name: macos-arm64
+            os: macos-latest
+            goos: darwin
+            goarch: arm64
+            rust_target: aarch64-apple-darwin
+            archive: warpforge-macos-arm64.tar.gz
+            ext: ""
+          - name: macos-amd64
+            os: macos-latest
+            goos: darwin
+            goarch: amd64
+            rust_target: x86_64-apple-darwin
+            archive: warpforge-macos-amd64.tar.gz
+            ext: ""
 
     steps:
       - uses: actions/checkout@v4
