@@ -1,5 +1,4 @@
 use std::path::Path;
-use std::process::Command;
 
 use eframe::egui;
 
@@ -56,7 +55,8 @@ fn find_font_bytes(candidates: &[&str]) -> Option<Vec<u8>> {
             }
         }
     }
-    if let Ok(out) = Command::new("fc-match")
+    #[cfg(target_os = "linux")]
+    if let Ok(out) = std::process::Command::new("/usr/bin/fc-match")
         .args(["-f", "%{file}\n", ":lang=ru"])
         .output()
     {

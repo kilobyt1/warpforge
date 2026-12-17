@@ -24,6 +24,18 @@ impl Lang {
                 }
             }
         }
+        // A Windows shortcut does not normally set LC_ALL or LANG.
+        #[cfg(windows)]
+        {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetUserDefaultUILanguage() -> u16;
+            }
+            // SAFETY: this read-only Win32 call takes no arguments or buffers.
+            if unsafe { GetUserDefaultUILanguage() } & 0x03ff == 0x19 {
+                return Lang::Ru;
+            }
+        }
         Lang::En
     }
 }
