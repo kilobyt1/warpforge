@@ -2,6 +2,14 @@
 *.conf
 warp-account.json
 *-account.json
+*.log
+*.dpapi
+*.key
+*.pem
+.env
+.env.*
+/.cache/
+/dist/
 
 # Compiled binaries
 /warpforge
