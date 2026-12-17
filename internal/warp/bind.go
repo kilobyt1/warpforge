@@ -13,8 +13,7 @@ import (
 
 type liteBind struct {
 	bypassMark uint32
-	udpConn    *net.UDPConn
-	closed     atomic.Bool
+	udpConn    atomic.Pointer[net.UDPConn]
 }
 
 type endpointAddr struct {
@@ -26,7 +25,6 @@ func newLiteBind(bypassMark uint32) *liteBind {
 }
 
 func (b *liteBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
-	b.closed.Store(false)
 	var lc net.ListenConfig
 	if ctrl := SocketControl(b.bypassMark, 0); ctrl != nil {
 		lc.Control = ctrl
@@ -36,23 +34,31 @@ func (b *liteBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 		return nil, 0, err
 	}
 	c := pc.(*net.UDPConn)
-	b.udpConn = c
+	if !b.udpConn.CompareAndSwap(nil, c) {
+		c.Close()
+		return nil, 0, errors.New("UDP bind is already open")
+	}
 	actual := uint16(c.LocalAddr().(*net.UDPAddr).Port)
-	return []conn.ReceiveFunc{b.receive}, actual, nil
+	// Each receiver belongs to one generation. An old receiver must never
+	// start reading a replacement socket when the device is brought back up.
+	receive := func(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
+		return receiveUDP(c, bufs, sizes, eps)
+	}
+	return []conn.ReceiveFunc{receive}, actual, nil
 }
 
-func (b *liteBind) receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
+func receiveUDP(c *net.UDPConn, bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
+	if len(bufs) == 0 || len(sizes) == 0 || len(eps) == 0 {
+		return 0, errors.New("missing receive buffers")
+	}
 	for {
-		if b.closed.Load() {
-			return 0, net.ErrClosed
-		}
-		n, addr, err := b.udpConn.ReadFromUDPAddrPort(bufs[0])
+		n, addr, err := c.ReadFromUDPAddrPort(bufs[0])
 		if err == nil {
 			sizes[0] = n
 			eps[0] = &endpointAddr{dst: addr}
 			return 1, nil
 		}
-		if b.closed.Load() || errors.Is(err, net.ErrClosed) {
+		if errors.Is(err, net.ErrClosed) {
 			return 0, net.ErrClosed
 		}
 		if ne, ok := err.(net.Error); ok && ne.Timeout() {
@@ -66,9 +72,16 @@ func (b *liteBind) receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int
 }
 
 func (b *liteBind) Send(bufs [][]byte, ep conn.Endpoint) error {
-	dst := ep.(*endpointAddr).dst
+	c := b.udpConn.Load()
+	if c == nil {
+		return net.ErrClosed
+	}
+	addr, ok := ep.(*endpointAddr)
+	if !ok || addr == nil {
+		return errors.New("invalid UDP endpoint")
+	}
 	for _, buf := range bufs {
-		if _, err := b.udpConn.WriteToUDPAddrPort(buf, dst); err != nil {
+		if _, err := c.WriteToUDPAddrPort(buf, addr.dst); err != nil {
 			return err
 		}
 	}
@@ -84,11 +97,11 @@ func (b *liteBind) ParseEndpoint(s string) (conn.Endpoint, error) {
 }
 
 func (b *liteBind) Close() error {
-	b.closed.Store(true)
-	if b.udpConn == nil {
+	c := b.udpConn.Swap(nil)
+	if c == nil {
 		return nil
 	}
-	return b.udpConn.Close()
+	return c.Close()
 }
 
 func (b *liteBind) SetMark(uint32) error { return nil }

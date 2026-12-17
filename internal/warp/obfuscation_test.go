@@ -48,6 +48,6 @@ func TestGenerateKeypair(t *testing.T) {
 		t.Fatalf("GenerateKeypair failed: %v", err)
 	}
 	if len(priv) != 44 || len(pub) != 44 || priv == pub {
-		t.Fatalf("unexpected base64 keypair lengths/values: priv=%q pub=%q", priv, pub)
+		t.Fatal("unexpected base64 keypair lengths/values")
 	}
 }

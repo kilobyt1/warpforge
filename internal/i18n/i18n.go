@@ -31,7 +31,7 @@ func Detect(flagVal string) Lang {
 			}
 		}
 	}
-	return En
+	return systemDefault()
 }
 
 // T picks the Russian or English string for the active language.

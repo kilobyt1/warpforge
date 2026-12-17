@@ -2,6 +2,7 @@ package warp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	mrand "math/rand"
 	"net"
@@ -49,11 +50,42 @@ type EndpointResult struct {
 type ScanOptions struct {
 	SamplePerPool int
 	Workers       int
+	MTU           int
 	Timeout       time.Duration
 	PingCount     int
 	AllPorts      bool
 	BypassMark    uint32
 	ExtraTargets  []string
+}
+
+// ValidateScanOptions bounds resource use before allocating jobs or opening
+// devices. Zero means "use the default" for the numeric fields.
+func ValidateScanOptions(opts ScanOptions) error {
+	if err := ValidateMTU(opts.MTU); err != nil {
+		return err
+	}
+	switch {
+	case opts.SamplePerPool < 0 || opts.SamplePerPool > 253:
+		return errors.New("sample must be 1..253 or 0 for default")
+	case opts.Workers < 0 || opts.Workers > 32:
+		return errors.New("workers must be 1..32 or 0 for default")
+	case opts.PingCount < 0 || opts.PingCount > 20:
+		return errors.New("ping count must be 1..20 or 0 for default")
+	case opts.Timeout < 0:
+		return errors.New("negative endpoint timeout")
+	case len(opts.ExtraTargets) > 256:
+		return errors.New("at most 256 extra targets are allowed")
+	}
+	for i, raw := range opts.ExtraTargets {
+		s := strings.TrimSpace(raw)
+		if ip, err := netip.ParseAddr(s); err == nil && ip.Is4() && ip.IsGlobalUnicast() {
+			continue
+		}
+		if err := ValidateEndpoint(s); err != nil {
+			return fmt.Errorf("extra target %d: expected IPv4 or IPv4:port", i+1)
+		}
+	}
+	return nil
 }
 
 type targetSpec struct {
@@ -63,6 +95,18 @@ type targetSpec struct {
 
 // ScanEndpoints scans Cloudflare WARP pools in parallel using isolated netstack tunnels.
 func ScanEndpoints(ctx context.Context, acct Account, obf Obfuscation, opts ScanOptions, onFound func(EndpointResult)) ([]EndpointResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := ValidateScanOptions(opts); err != nil {
+		return nil, err
+	}
+	if err := ValidateAccount(acct); err != nil {
+		return nil, err
+	}
+	if err := ValidateObfuscation(obf); err != nil {
+		return nil, err
+	}
 	if opts.SamplePerPool <= 0 {
 		opts.SamplePerPool = 5
 	}
@@ -89,10 +133,18 @@ func ScanEndpoints(ctx context.Context, acct Account, obf Obfuscation, opts Scan
 	close(jobs)
 
 	var (
-		mu      sync.Mutex
-		results []EndpointResult
-		wg      sync.WaitGroup
+		mu       sync.Mutex
+		firstErr error
+		results  []EndpointResult
+		wg       sync.WaitGroup
 	)
+	recordError := func(err error) {
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		mu.Unlock()
+	}
 
 	cfPingDst := netip.MustParseAddr("1.1.1.1")
 
@@ -100,8 +152,12 @@ func ScanEndpoints(ctx context.Context, acct Account, obf Obfuscation, opts Scan
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			tun, err := OpenTunnel(acct, obf, opts.BypassMark, nil)
+			if ctx.Err() != nil {
+				return
+			}
+			tun, err := OpenTunnelWithMTU(acct, obf, opts.BypassMark, nil, opts.MTU)
 			if err != nil {
+				recordError(fmt.Errorf("open WARP test tunnel: %w", err))
 				return
 			}
 			defer tun.Close()
@@ -119,18 +175,27 @@ func ScanEndpoints(ctx context.Context, acct Account, obf Obfuscation, opts Scan
 						return
 					}
 					ep := net.JoinHostPort(target.ip, strconv.Itoa(port))
-					if !tun.SetEndpointAndWait(ctx, ep, opts.Timeout) {
+					if err := tun.setEndpointAndWait(ctx, ep, opts.Timeout); err != nil {
+						if !errors.Is(err, ErrHandshakeTimeout) {
+							recordError(err)
+							return
+						}
 						continue
 					}
 					meta, traceRTT, err := tun.FetchTrace(ctx, opts.Timeout)
 					if err != nil {
+						recordError(fmt.Errorf("Cloudflare trace: %w", err))
 						continue
 					}
-					rtt, loss := tun.PingInside(cfPingDst, opts.PingCount, opts.Timeout)
+					rtt, loss := tun.pingInside(ctx, cfPingDst, opts.PingCount, opts.Timeout)
+					if ctx.Err() != nil {
+						return
+					}
 					if rtt == 0 {
 						rtt = traceRTT
 					}
 					if loss >= 1.0 {
+						recordError(errors.New("handshake and trace succeeded but no ICMP replies were received"))
 						continue
 					}
 					res := EndpointResult{
@@ -154,6 +219,9 @@ func ScanEndpoints(ctx context.Context, acct Account, obf Obfuscation, opts Scan
 	}
 
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	sort.Slice(results, func(i, j int) bool {
 		if results[i].Loss != results[j].Loss {
@@ -163,6 +231,9 @@ func ScanEndpoints(ctx context.Context, acct Account, obf Obfuscation, opts Scan
 	})
 
 	if len(results) == 0 {
+		if firstErr != nil {
+			return nil, fmt.Errorf("no usable WARP endpoints: %w", firstErr)
+		}
 		return nil, fmt.Errorf("no working WARP endpoints found (tried %d IPs)", len(candidates))
 	}
 	return results, nil

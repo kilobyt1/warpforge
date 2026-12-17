@@ -2,7 +2,6 @@ package warp
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -12,6 +11,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/device"
@@ -34,24 +34,32 @@ var ErrHandshakeTimeout = errors.New("handshake timed out")
 
 // TraceMeta holds Cloudflare WARP edge metadata retrieved inside the tunnel.
 type TraceMeta struct {
-	ExitIP string
-	Colo   string
-	Loc    string
-	Warp   string
+	ExitIP    string
+	Colo      string
+	Loc       string
+	Warp      string
+	TraceMS   int64
+	ConnectMS int64
+}
+
+// Active reports an explicit acknowledgement by Cloudflare. A handshake or a
+// changed exit address alone does not establish that WARP is active.
+func (meta TraceMeta) Active() bool {
+	return meta.Warp == "on" || meta.Warp == "plus"
 }
 
 // Tunnel wraps an in-memory AmneziaWG userspace device + gVisor netstack.
 type Tunnel struct {
-	dev     *device.Device
-	tnet    *netstack.Net
-	acct    Account
-	obf     Obfuscation
-	client  *http.Client
-	dnsUsed []netip.Addr
+	dev       *device.Device
+	tnet      *netstack.Net
+	peerHex   string
+	ipv6      bool
+	client    *http.Client
+	closeOnce sync.Once
 }
 
 func b64ToHex(b64 string) (string, error) {
-	raw, err := base64.StdEncoding.DecodeString(b64)
+	raw, err := decodeKey(b64)
 	if err != nil {
 		return "", err
 	}
@@ -65,17 +73,30 @@ func OpenTunnel(acct Account, obf Obfuscation, bypassMark uint32, dnsAddrs []net
 
 // OpenTunnelWithMTU starts an isolated userspace AmneziaWG tunnel with custom MTU.
 func OpenTunnelWithMTU(acct Account, obf Obfuscation, bypassMark uint32, dnsAddrs []netip.Addr, mtu int) (*Tunnel, error) {
-	if mtu <= 0 {
+	if err := ValidateMTU(mtu); err != nil {
+		return nil, err
+	}
+	if mtu == 0 {
 		mtu = TunnelMTU
 	}
-	v4, err := netip.ParseAddr(strings.Split(acct.IPv4, "/")[0])
+	locals, err := accountAddresses(acct)
 	if err != nil {
-		return nil, fmt.Errorf("invalid account ipv4 %q: %w", acct.IPv4, err)
+		return nil, err
 	}
-	locals := []netip.Addr{v4}
-	if acct.IPv6 != "" {
-		if v6, err := netip.ParseAddr(strings.Split(acct.IPv6, "/")[0]); err == nil {
-			locals = append(locals, v6)
+	peerHex, err := b64ToHex(acct.PeerPublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("peer public key: %w", err)
+	}
+	uapi, err := buildBaseUAPI(acct.PrivateKey, obf)
+	if err != nil {
+		return nil, err
+	}
+	for _, dns := range dnsAddrs {
+		if !dns.IsGlobalUnicast() || dns.Zone() != "" || dns.Is4In6() {
+			return nil, errors.New("invalid tunnel DNS address")
+		}
+		if dns.Is6() && acct.IPv6 == "" {
+			return nil, errors.New("IPv6 DNS requires a WARP IPv6 address")
 		}
 	}
 	if len(dnsAddrs) == 0 {
@@ -90,11 +111,6 @@ func OpenTunnelWithMTU(acct Account, obf Obfuscation, bypassMark uint32, dnsAddr
 	bind := newLiteBind(bypassMark)
 	dev := device.NewDevice(tunDev, bind, device.NewLogger(device.LogLevelSilent, ""))
 
-	uapi, err := buildBaseUAPI(acct.PrivateKey, obf)
-	if err != nil {
-		dev.Close()
-		return nil, err
-	}
 	if err := dev.IpcSet(uapi); err != nil {
 		dev.Close()
 		return nil, fmt.Errorf("IpcSet base: %w", err)
@@ -114,18 +130,22 @@ func OpenTunnelWithMTU(acct Account, obf Obfuscation, bypassMark uint32, dnsAddr
 	return &Tunnel{
 		dev:     dev,
 		tnet:    tnet,
-		acct:    acct,
-		obf:     obf,
-		client:  &http.Client{Transport: tr},
-		dnsUsed: dnsAddrs,
+		peerHex: peerHex,
+		ipv6:    acct.IPv6 != "",
+		client:  &http.Client{Transport: tr, CheckRedirect: noRedirect},
 	}, nil
 }
 
 // Close tears down the in-memory tunnel.
 func (t *Tunnel) Close() {
-	if t.dev != nil {
-		t.dev.Close()
-	}
+	t.closeOnce.Do(func() {
+		if t.client != nil {
+			t.client.CloseIdleConnections()
+		}
+		if t.dev != nil {
+			t.dev.Close()
+		}
+	})
 }
 
 // Net returns the underlying netstack network for custom TCP/UDP dials inside the tunnel.
@@ -135,42 +155,64 @@ func (t *Tunnel) Net() *netstack.Net {
 
 // SetEndpointAndWait configures the WARP peer endpoint and waits for a WireGuard/AWG handshake.
 func (t *Tunnel) SetEndpointAndWait(ctx context.Context, endpoint string, timeout time.Duration) bool {
-	pubHex, err := b64ToHex(t.acct.PeerPublicKey)
-	if err != nil {
-		return false
+	return t.setEndpointAndWait(ctx, endpoint, timeout) == nil
+}
+
+func (t *Tunnel) setEndpointAndWait(ctx context.Context, endpoint string, timeout time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := ValidateEndpoint(endpoint); err != nil {
+		return err
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "replace_peers=true\n")
-	fmt.Fprintf(&b, "public_key=%s\n", pubHex)
+	fmt.Fprintf(&b, "public_key=%s\n", t.peerHex)
 	fmt.Fprintf(&b, "endpoint=%s\n", endpoint)
 	fmt.Fprintf(&b, "allowed_ip=0.0.0.0/0\n")
-	fmt.Fprintf(&b, "allowed_ip=::/0\n")
+	if t.ipv6 {
+		fmt.Fprintf(&b, "allowed_ip=::/0\n")
+	}
 	fmt.Fprintf(&b, "persistent_keepalive_interval=%d\n", KeepaliveSec)
 
 	if err := t.dev.IpcSet(b.String()); err != nil {
-		return false
+		return fmt.Errorf("configure tunnel peer: %w", err)
 	}
+	return waitForHandshake(ctx, timeout, t.dev.IpcGet)
+}
 
-	deadline := time.Now().Add(timeout)
+func waitForHandshake(ctx context.Context, timeout time.Duration, read func() (string, error)) error {
+	pollCtx, cancel := context.WithTimeoutCause(ctx, timeout, ErrHandshakeTimeout)
+	defer cancel()
 	wait := handshakeStart
-	for time.Now().Before(deadline) {
-		if ctx.Err() != nil {
-			return false
+	for {
+		if err := context.Cause(pollCtx); err != nil {
+			return err
 		}
-		conf, err := t.dev.IpcGet()
-		if err == nil && hasHandshake(conf) {
-			return true
+		conf, err := read()
+		if err != nil {
+			return fmt.Errorf("read handshake state: %w", err)
 		}
-		time.Sleep(wait)
-		if wait < handshakeMax {
-			wait *= 2
+		if hasHandshake(conf) {
+			return context.Cause(pollCtx)
+		}
+		select {
+		case <-pollCtx.Done():
+			return context.Cause(pollCtx)
+		case <-time.After(wait):
+			wait = min(2*wait, handshakeMax)
 		}
 	}
-	return false
 }
 
 // ConnectTunnel opens an in-memory tunnel and connects to endpoint with automatic socket reopen retry on timeout.
 func ConnectTunnel(ctx context.Context, acct Account, obf Obfuscation, endpoint string, bypassMark uint32, dnsAddrs []netip.Addr, mtu int) (*Tunnel, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := ValidateEndpoint(endpoint); err != nil {
+		return nil, err
+	}
 	const maxAttempts = 2
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if ctx.Err() != nil {
@@ -180,10 +222,14 @@ func ConnectTunnel(ctx context.Context, acct Account, obf Obfuscation, endpoint 
 		if err != nil {
 			return nil, err
 		}
-		if tun.SetEndpointAndWait(ctx, endpoint, DefaultHandshakeTimeout) {
+		err = tun.setEndpointAndWait(ctx, endpoint, DefaultHandshakeTimeout)
+		if err == nil {
 			return tun, nil
 		}
 		tun.Close()
+		if !errors.Is(err, ErrHandshakeTimeout) {
+			return nil, err
+		}
 	}
 	return nil, fmt.Errorf("%w with %s", ErrHandshakeTimeout, endpoint)
 }
@@ -203,6 +249,19 @@ func hasHandshake(ipc string) bool {
 
 // FetchTrace queries https://1.1.1.1/cdn-cgi/trace inside the tunnel without needing DNS.
 func (t *Tunnel) FetchTrace(ctx context.Context, timeout time.Duration) (TraceMeta, time.Duration, error) {
+	return fetchTrace(ctx, t.client, timeout)
+}
+
+// CurrentTrace uses the ordinary OS route without creating a tunnel. Never
+// call it as fallback for a WARP failure: it is an explicit comparison only.
+func CurrentTrace(ctx context.Context) (TraceMeta, error) {
+	tr := &http.Transport{DisableKeepAlives: true}
+	defer tr.CloseIdleConnections()
+	meta, _, err := fetchTrace(ctx, &http.Client{Transport: tr, CheckRedirect: noRedirect}, 5*time.Second)
+	return meta, err
+}
+
+func fetchTrace(ctx context.Context, client *http.Client, timeout time.Duration) (TraceMeta, time.Duration, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -212,17 +271,23 @@ func (t *Tunnel) FetchTrace(ctx context.Context, timeout time.Duration) (TraceMe
 	}
 
 	t0 := time.Now()
-	resp, err := t.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return TraceMeta{}, 0, err
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return TraceMeta{}, 0, fmt.Errorf("Cloudflare trace HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
 	if err != nil {
 		return TraceMeta{}, 0, err
 	}
 	rtt := time.Since(t0)
+	if len(body) > 4096 {
+		return TraceMeta{}, rtt, errors.New("oversized Cloudflare trace response")
+	}
 
 	var meta TraceMeta
 	for _, line := range strings.Split(string(body), "\n") {
@@ -244,11 +309,42 @@ func (t *Tunnel) FetchTrace(ctx context.Context, timeout time.Duration) (TraceMe
 	if meta.Colo == "" {
 		return meta, rtt, fmt.Errorf("missing colo in trace response")
 	}
+	if ip, err := netip.ParseAddr(meta.ExitIP); err != nil || !ip.IsGlobalUnicast() || ip.Zone() != "" {
+		return TraceMeta{}, rtt, errors.New("missing or invalid exit IP in trace response")
+	}
+	if !traceCode(meta.Colo, 3) || (meta.Loc != "" && !traceCode(meta.Loc, 2)) {
+		return TraceMeta{}, rtt, fmt.Errorf("invalid region in trace response")
+	}
+	switch meta.Warp {
+	case "on", "plus", "off":
+	default:
+		meta.Warp = "unknown"
+	}
+	meta.TraceMS = rtt.Milliseconds()
 	return meta, rtt, nil
+}
+
+func traceCode(code string, size int) bool {
+	if len(code) != size {
+		return false
+	}
+	for _, v := range code {
+		if v < 'A' || v > 'Z' {
+			return false
+		}
+	}
+	return true
 }
 
 // PingInside sends ICMP echoes to dst (e.g. 1.1.1.1) inside the tunnel to measure RTT and loss.
 func (t *Tunnel) PingInside(dst netip.Addr, count int, timeout time.Duration) (time.Duration, float64) {
+	return t.pingInside(context.Background(), dst, count, timeout)
+}
+
+func (t *Tunnel) pingInside(ctx context.Context, dst netip.Addr, count int, timeout time.Duration) (time.Duration, float64) {
+	if count <= 0 || count > 65535 || timeout <= 0 || ctx.Err() != nil {
+		return 0, 1
+	}
 	pc, err := t.tnet.DialPingAddr(netip.Addr{}, dst)
 	if err != nil {
 		return 0, 1.0
@@ -262,10 +358,20 @@ func (t *Tunnel) PingInside(dst netip.Addr, count int, timeout time.Duration) (t
 	received := 0
 
 	drain := func(deadline time.Time) {
-		for received < count {
-			_ = pc.SetReadDeadline(deadline)
+		for received < count && ctx.Err() == nil && time.Now().Before(deadline) {
+			// Limit the time a cancelled operation can spend blocked in Read.
+			wake := time.Now().Add(150 * time.Millisecond)
+			if deadline.Before(wake) {
+				wake = deadline
+			}
+			if err := pc.SetReadDeadline(wake); err != nil {
+				return
+			}
 			n, err := pc.Read(buf)
 			if err != nil {
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					continue
+				}
 				return
 			}
 			msg, err := icmp.ParseMessage(1, buf[:n])
@@ -283,6 +389,9 @@ func (t *Tunnel) PingInside(dst netip.Addr, count int, timeout time.Duration) (t
 	}
 
 	for seq := 0; seq < count; seq++ {
+		if ctx.Err() != nil {
+			return 0, 1
+		}
 		msg := icmp.Message{
 			Type: ipv4.ICMPTypeEcho,
 			Body: &icmp.Echo{ID: 0x5746, Seq: seq, Data: []byte("warpforge")},
@@ -317,6 +426,22 @@ func (t *Tunnel) ProbeHTTPS(ctx context.Context, method, urlStr, pinIP string, b
 	if err != nil {
 		return 0, "", 0, err
 	}
+	if req.URL.Scheme != "https" || req.URL.Hostname() == "" || req.URL.User != nil {
+		return 0, "", 0, errors.New("probe requires an HTTPS URL without credentials")
+	}
+	pinNetwork := "tcp4"
+	if pinIP != "" {
+		ip, err := netip.ParseAddr(pinIP)
+		if err != nil || !ip.IsGlobalUnicast() || ip.Zone() != "" || ip.Is4In6() {
+			return 0, "", 0, errors.New("invalid probe IP")
+		}
+		if ip.Is6() {
+			if !t.ipv6 {
+				return 0, "", 0, errors.New("IPv6 probe requires a WARP IPv6 address")
+			}
+			pinNetwork = "tcp6"
+		}
+	}
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -330,16 +455,14 @@ func (t *Tunnel) ProbeHTTPS(ctx context.Context, method, urlStr, pinIP string, b
 				if port == "" {
 					port = "443"
 				}
-				return t.tnet.DialContext(dctx, "tcp4", net.JoinHostPort(pinIP, port))
+				return t.tnet.DialContext(dctx, pinNetwork, net.JoinHostPort(pinIP, port))
 			}
 			return t.tnet.DialContext(dctx, network, addr)
 		},
 	}
 	client := &http.Client{
-		Transport: tr,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+		Transport:     tr,
+		CheckRedirect: noRedirect,
 	}
 
 	t0 := time.Now()
@@ -348,11 +471,14 @@ func (t *Tunnel) ProbeHTTPS(ctx context.Context, method, urlStr, pinIP string, b
 		return 0, "", 0, err
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	return resp.StatusCode, string(data), time.Since(t0), nil
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	return resp.StatusCode, string(data), time.Since(t0), err
 }
 
 func buildBaseUAPI(privKey string, obf Obfuscation) (string, error) {
+	if err := ValidateObfuscation(obf); err != nil {
+		return "", err
+	}
 	privHex, err := b64ToHex(privKey)
 	if err != nil {
 		return "", fmt.Errorf("private key: %w", err)
