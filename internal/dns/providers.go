@@ -125,6 +125,12 @@ func LoadProvidersChecked(path string) ([]ProviderSpec, error) {
 
 // SaveProviders writes the provider list atomically (preferring the existing file location).
 func SaveProviders(path string, list []ProviderSpec) error {
+	if _, err := LoadProvidersChecked(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if len(list) == 0 {
+		return errors.New("empty DNS provider list")
+	}
 	if strings.TrimSpace(path) == "" || path == DefaultProvidersFile {
 		target := DefaultProvidersFile
 		if _, err := os.Stat(target); err != nil {

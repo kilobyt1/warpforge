@@ -175,32 +175,61 @@ func LoadOrRegister(ctx context.Context, client *http.Client, accountPath string
 			return Account{}, err
 		}
 	}
-	return RegisterWARP(ctx, client)
+	return registerAndSave(ctx, client, accountPath)
+}
+
+func registerAndSave(ctx context.Context, client *http.Client, path string) (Account, error) {
+	acct, err := RegisterWARP(ctx, client)
+	if err == nil && path != "" {
+		err = SaveAccount(path, acct)
+	}
+	return acct, err
 }
 
 // RotateOrRegister rotates the public key on an existing account file or registers fresh.
 func RotateOrRegister(ctx context.Context, client *http.Client, accountPath string, fresh bool) (Account, error) {
 	if !fresh && accountPath != "" {
 		existing, err := LoadAccount(accountPath)
-		if err == nil && existing.ID != "" && existing.Token != "" {
-			priv, pub, kerr := GenerateKeypair()
-			if kerr == nil {
-				patchURL := fmt.Sprintf("%s/%s", regBaseURL, existing.ID)
-				body, perr := doCFJSON(ctx, client, http.MethodPatch, patchURL, existing.Token, map[string]string{"key": pub})
-				if perr == nil {
-					rotated, rerr := parseRegResp(body, priv)
-					if rerr == nil {
-						rotated.ID = existing.ID
-						rotated.Token = existing.Token
-						return rotated, nil
-					}
-				}
+		if err == nil {
+			if existing.ID == "" || existing.Token == "" {
+				return Account{}, errors.New("rotation requires account ID and token")
 			}
-		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			priv, pub, err := GenerateKeypair()
+			if err != nil {
+				return Account{}, err
+			}
+			pending := strings.TrimSpace(accountPath) + ".pending"
+			existing.PrivateKey = priv
+			data, err := json.MarshalIndent(existing, "", "  ")
+			if err != nil {
+				return Account{}, err
+			}
+			if err := fileutil.CreatePrivate(pending, data); err != nil {
+				return Account{}, fmt.Errorf("cannot reserve rotation recovery file: %w", err)
+			}
+			// A lost PATCH response does not imply the old key is still active.
+			body, err := doCFJSON(ctx, client, http.MethodPatch, regBaseURL+"/"+existing.ID, existing.Token, map[string]string{"key": pub})
+			var rotated Account
+			if err == nil {
+				rotated, err = parseRegResp(body, priv)
+			}
+			if err == nil {
+				rotated.ID, rotated.Token = existing.ID, existing.Token
+				err = SaveAccount(accountPath, rotated)
+			}
+			if err != nil {
+				return Account{}, fmt.Errorf("rotation incomplete; check old account and new key in %s: %w", pending, err)
+			}
+			if err := os.Remove(pending); err != nil {
+				return Account{}, fmt.Errorf("rotation saved; remove recovery file: %w", err)
+			}
+			return rotated, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
 			return Account{}, err
 		}
 	}
-	return RegisterWARP(ctx, client)
+	return registerAndSave(ctx, client, accountPath)
 }
 
 func doCFJSON(ctx context.Context, client *http.Client, method, urlStr, token string, payload any) ([]byte, error) {

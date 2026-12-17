@@ -66,6 +66,9 @@ func b64ToHex(b64 string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if len(raw) != 32 {
+		return "", errors.New("expected a 32-byte key")
+	}
 	return hex.EncodeToString(raw), nil
 }
 
@@ -146,6 +149,10 @@ func (t *Tunnel) Net() *netstack.Net {
 
 // SetEndpointAndWait configures the WARP peer endpoint and waits for a WireGuard/AWG handshake.
 func (t *Tunnel) SetEndpointAndWait(ctx context.Context, endpoint string, timeout time.Duration) bool {
+	return t.setPeer(ctx, endpoint, timeout, "0.0.0.0/0, ::/0", KeepaliveSec)
+}
+
+func (t *Tunnel) setPeer(ctx context.Context, endpoint string, timeout time.Duration, routes string, keepalive int) bool {
 	pubHex, err := b64ToHex(t.acct.PeerPublicKey)
 	if err != nil {
 		return false
@@ -154,9 +161,11 @@ func (t *Tunnel) SetEndpointAndWait(ctx context.Context, endpoint string, timeou
 	fmt.Fprintf(&b, "replace_peers=true\n")
 	fmt.Fprintf(&b, "public_key=%s\n", pubHex)
 	fmt.Fprintf(&b, "endpoint=%s\n", endpoint)
-	fmt.Fprintf(&b, "allowed_ip=0.0.0.0/0\n")
-	fmt.Fprintf(&b, "allowed_ip=::/0\n")
-	fmt.Fprintf(&b, "persistent_keepalive_interval=%d\n", KeepaliveSec)
+	for _, route := range strings.Split(routes, ",") {
+		fmt.Fprintf(&b, "allowed_ip=%s\n", strings.TrimSpace(route))
+	}
+	// Trigger the first handshake even when periodic keepalives are disabled.
+	fmt.Fprintf(&b, "persistent_keepalive_interval=%d\n", max(1, keepalive))
 
 	if err := t.dev.IpcSet(b.String()); err != nil {
 		return false
@@ -182,6 +191,13 @@ func (t *Tunnel) SetEndpointAndWait(ctx context.Context, endpoint string, timeou
 
 // ConnectTunnel opens an in-memory tunnel and connects to endpoint with automatic socket reopen retry on timeout.
 func ConnectTunnel(ctx context.Context, acct Account, obf Obfuscation, endpoint string, bypassMark uint32, dnsAddrs []netip.Addr, mtu int) (*Tunnel, error) {
+	return ConnectProfile(ctx, acct, obf, endpoint, bypassMark, dnsAddrs, mtu, "0.0.0.0/0, ::/0", KeepaliveSec)
+}
+
+func ConnectProfile(ctx context.Context, acct Account, obf Obfuscation, endpoint string, bypassMark uint32, dnsAddrs []netip.Addr, mtu int, routes string, keepalive int) (*Tunnel, error) {
+	if ep, err := netip.ParseAddrPort(endpoint); err != nil || !ep.Addr().Is4() || ep.Port() == 0 {
+		return nil, errors.New("expected IPv4 endpoint with a nonzero port")
+	}
 	const maxAttempts = 2
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if ctx.Err() != nil {
@@ -191,7 +207,14 @@ func ConnectTunnel(ctx context.Context, acct Account, obf Obfuscation, endpoint 
 		if err != nil {
 			return nil, err
 		}
-		if tun.SetEndpointAndWait(ctx, endpoint, DefaultHandshakeTimeout) {
+		if tun.setPeer(ctx, endpoint, DefaultHandshakeTimeout, routes, keepalive) {
+			if keepalive == 0 {
+				pub, _ := b64ToHex(acct.PeerPublicKey)
+				if err := tun.dev.IpcSet("public_key=" + pub + "\npersistent_keepalive_interval=0\n"); err != nil {
+					tun.Close()
+					return nil, err
+				}
+			}
 			return tun, nil
 		}
 		tun.Close()

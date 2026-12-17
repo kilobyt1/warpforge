@@ -45,11 +45,7 @@ type ProbeResult struct {
 	ProxiesDailyAPI   bool
 	ProxiesGeminiV6   bool
 	ProxiesDailyV6    bool
-	ProxiesChatGPTV6  bool
-	ProxiesClaudeV6   bool
 	CloudcodeDirect   bool
-	ProxiesChatGPT    bool
-	ProxiesClaude     bool
 	StabilityOK       int
 	StabilityTotal    int
 	AvgHTTPSLatency   time.Duration
@@ -133,7 +129,7 @@ func ScanProviders(ctx context.Context, opts ScanOptions) ([]ProbeResult, error)
 		ips := p.StaticIPs
 		if len(ips) == 0 && p.Host != "" {
 			resolved := resolveViaResolvers(ctx, tunnelDial, p.Host, opts.Timeout, opts.ScanIPv6)
-			if len(resolved) == 0 && opts.Tunnel != nil {
+			if len(resolved) == 0 && opts.Tunnel != nil && opts.CompareDirect {
 				resolved = resolveViaResolvers(ctx, directDial, p.Host, opts.Timeout, opts.ScanIPv6)
 			}
 			ips = resolved
@@ -143,6 +139,9 @@ func ScanProviders(ctx context.Context, opts ScanOptions) ([]ProbeResult, error)
 			continue
 		}
 		for _, ip := range ips {
+			if !opts.ScanIPv6 && isIPv6Addr(ip) {
+				continue
+			}
 			jobs = append(jobs, job{provider: p, ip: ip})
 		}
 	}
@@ -189,6 +188,9 @@ func ScanProviders(ctx context.Context, opts ScanOptions) ([]ProbeResult, error)
 	}
 	wg.Wait()
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	sortResults(results)
 	return results, nil
 }
@@ -418,25 +420,13 @@ func probeSingleIP(ctx context.Context, p ProviderSpec, ip string, primaryDial, 
 	}
 
 	gemA, _, _ := dnswire.Resolve(ctx, primaryDial, ip, "gemini.google.com", dnsmessage.TypeA, opts.Timeout)
-	gemAAAA, _, _ := dnswire.Resolve(ctx, primaryDial, ip, "gemini.google.com", dnsmessage.TypeAAAA, opts.Timeout)
 	dailyA, _, _ := dnswire.Resolve(ctx, primaryDial, ip, "daily-cloudcode-pa.googleapis.com", dnsmessage.TypeA, opts.Timeout)
-	dailyAAAA, _, _ := dnswire.Resolve(ctx, primaryDial, ip, "daily-cloudcode-pa.googleapis.com", dnsmessage.TypeAAAA, opts.Timeout)
 	ccA, _, _ := dnswire.Resolve(ctx, primaryDial, ip, "cloudcode-pa.googleapis.com", dnsmessage.TypeA, opts.Timeout)
 	gptA, _, _ := dnswire.Resolve(ctx, primaryDial, ip, "chatgpt.com", dnsmessage.TypeA, opts.Timeout)
-	cldA, _, _ := dnswire.Resolve(ctx, primaryDial, ip, "claude.ai", dnsmessage.TypeA, opts.Timeout)
 
-	res.HasAAAA = len(gemAAAA) > 0 || len(dailyAAAA) > 0
 	res.ProxiesGemini = len(gemA) > 0 && !IsDirectGoogleIP(gemA[0])
 	res.ProxiesDailyAPI = len(dailyA) > 0 && !IsDirectGoogleIP(dailyA[0])
 	res.CloudcodeDirect = len(ccA) > 0 && IsDirectGoogleIP(ccA[0])
-	res.ProxiesChatGPT = len(gptA) > 0
-	res.ProxiesClaude = len(cldA) > 0
-
-	if res.HasAAAA {
-		res.Tags = append(res.Tags, "IPv6/AAAA")
-	} else {
-		res.Tags = append(res.Tags, "IPv4-only")
-	}
 	if res.ProxiesGemini {
 		res.Tags = append(res.Tags, "Gemini")
 	} else {
@@ -470,14 +460,12 @@ func probeSingleIP(ctx context.Context, p ProviderSpec, ip string, primaryDial, 
 
 	var okV6, totalV6 int
 	if opts.ScanIPv6 {
+		gemAAAA, _, _ := dnswire.Resolve(ctx, primaryDial, ip, "gemini.google.com", dnsmessage.TypeAAAA, opts.Timeout)
+		dailyAAAA, _, _ := dnswire.Resolve(ctx, primaryDial, ip, "daily-cloudcode-pa.googleapis.com", dnsmessage.TypeAAAA, opts.Timeout)
 		gptAAAA, _, _ := dnswire.Resolve(ctx, primaryDial, ip, "chatgpt.com", dnsmessage.TypeAAAA, opts.Timeout)
-		cldAAAA, _, _ := dnswire.Resolve(ctx, primaryDial, ip, "claude.ai", dnsmessage.TypeAAAA, opts.Timeout)
-
-		res.HasAAAA = res.HasAAAA || len(gptAAAA) > 0 || len(cldAAAA) > 0
+		res.HasAAAA = len(gemAAAA)+len(dailyAAAA)+len(gptAAAA) > 0
 		res.ProxiesGeminiV6 = len(gemAAAA) > 0 && !IsDirectGoogleIP(gemAAAA[0])
 		res.ProxiesDailyV6 = len(dailyAAAA) > 0 && !IsDirectGoogleIP(dailyAAAA[0])
-		res.ProxiesChatGPTV6 = len(gptAAAA) > 0
-		res.ProxiesClaudeV6 = len(cldAAAA) > 0
 
 		if res.ProxiesGeminiV6 {
 			res.Tags = append(res.Tags, "Gemini:v6")
@@ -525,8 +513,10 @@ func probeSingleIP(ctx context.Context, p ProviderSpec, ip string, primaryDial, 
 		res.Tags = append(res.Tags, "HTTPS-dead")
 	case !effectiveGem || !effectiveDaily || onlyRUExit:
 		res.Category = CatSmartPartial
-	case res.HasAAAA:
+	case okV6 > 0 && okCount > 0:
 		res.Category = CatSmartDualStack
+	case res.HasAAAA || okCount == 0:
+		res.Category = CatSmartPartial
 	default:
 		res.Category = CatSmartIPv4
 	}
@@ -666,7 +656,7 @@ func probeHTTPSSeries(ctx context.Context, dial DialFunc, urlStr, pinIP, method,
 	var total time.Duration
 	for i := 0; i < count; i++ {
 		code, _, dt, err := doPinnedHTTPS(ctx, dial, method, urlStr, pinIP, body, timeout)
-		if err == nil && code > 0 {
+		if err == nil && ((code >= 200 && code < 400) || (method == http.MethodPost && code == http.StatusUnauthorized)) {
 			okCount++
 			total += dt
 		}

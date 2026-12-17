@@ -26,6 +26,28 @@ func TestHTTPStatusClassification(t *testing.T) {
 	}
 }
 
+func TestFourthResolverAndSecondAddress(t *testing.T) {
+	lookup := func(ctx context.Context, name string) (resolution, error) {
+		return lookupSelected(ctx, []string{"a", "b", "c", "d"}, name, false,
+			func(_ context.Context, server, _ string, _ dnsmessage.Type, _ time.Duration) ([]string, error) {
+				if server != "d" {
+					return nil, errors.New("offline")
+				}
+				return []string{"192.0.2.1", "192.0.2.2"}, nil
+			})
+	}
+	probe := func(_ context.Context, _, _, ip, _ string, _ time.Duration) (int, string, time.Duration, error) {
+		if ip == "192.0.2.1" {
+			return 0, "", 0, errors.New("network error")
+		}
+		return 200, "", time.Millisecond, nil
+	}
+	got := checkTarget(context.Background(), smokeTargets()[0], "", lookup, probe)
+	if got.DNSServer != 4 || got.Resolved != "192.0.2.2" || got.Status != "ok" {
+		t.Fatalf("fallback failed: %+v", got)
+	}
+}
+
 func TestLookupSelectedFallsBackToNextDNSServer(t *testing.T) {
 	var tried []string
 	res, err := lookupSelected(context.Background(), []string{"5.175.161.3", "37.221.93.141"}, "gemini.google.com", false, func(_ context.Context, server, host string, _ dnsmessage.Type, _ time.Duration) ([]string, error) {

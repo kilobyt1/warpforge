@@ -66,6 +66,12 @@ func ScanEndpoints(ctx context.Context, acct Account, obf Obfuscation, opts Scan
 	if opts.SamplePerPool <= 0 {
 		opts.SamplePerPool = 5
 	}
+	if opts.SamplePerPool > 254 {
+		return nil, fmt.Errorf("sample must not exceed 254 addresses per subnet")
+	}
+	if _, err := b64ToHex(acct.PeerPublicKey); err != nil {
+		return nil, fmt.Errorf("invalid peer key: %w", err)
+	}
 	if opts.Workers <= 0 {
 		opts.Workers = 16
 	}
@@ -91,6 +97,7 @@ func ScanEndpoints(ctx context.Context, acct Account, obf Obfuscation, opts Scan
 	var (
 		mu      sync.Mutex
 		results []EndpointResult
+		openErr error
 		wg      sync.WaitGroup
 	)
 
@@ -102,6 +109,9 @@ func ScanEndpoints(ctx context.Context, acct Account, obf Obfuscation, opts Scan
 			defer wg.Done()
 			tun, err := OpenTunnel(acct, obf, opts.BypassMark, nil)
 			if err != nil {
+				mu.Lock()
+				openErr = err
+				mu.Unlock()
 				return
 			}
 			defer tun.Close()
@@ -123,7 +133,7 @@ func ScanEndpoints(ctx context.Context, acct Account, obf Obfuscation, opts Scan
 						continue
 					}
 					meta, traceRTT, err := tun.FetchTrace(ctx, opts.Timeout)
-					if err != nil {
+					if err != nil || !meta.Active() {
 						continue
 					}
 					rtt, loss := tun.PingInside(cfPingDst, opts.PingCount, opts.Timeout)
@@ -154,6 +164,12 @@ func ScanEndpoints(ctx context.Context, acct Account, obf Obfuscation, opts Scan
 	}
 
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(results) == 0 && openErr != nil {
+		return nil, fmt.Errorf("open scan tunnel: %w", openErr)
+	}
 
 	sort.Slice(results, func(i, j int) bool {
 		if results[i].Loss != results[j].Loss {
@@ -195,16 +211,8 @@ func buildCandidates(perPool int, extra []string) []targetSpec {
 
 	for _, p := range warpPoolsV4 {
 		base := p.Addr().As4()
-		used := make(map[byte]struct{})
-		for i := 0; i < perPool; i++ {
-			var host byte
-			for attempt := 0; attempt < 10; attempt++ {
-				host = byte(1 + mrand.Intn(253))
-				if _, dup := used[host]; !dup {
-					used[host] = struct{}{}
-					break
-				}
-			}
+		for _, n := range mrand.Perm(254)[:min(254, perPool)] {
+			host := byte(n + 1)
 			addr := netip.AddrFrom4([4]byte{base[0], base[1], base[2], host})
 			add(addr.String(), 0)
 		}

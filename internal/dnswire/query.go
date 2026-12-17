@@ -152,7 +152,9 @@ func ask(ctx context.Context, dial DialFunc, serverIP, domain string, qtype dnsm
 	if hdr.RCode != dnsmessage.RCodeSuccess {
 		return nil, dt, fmt.Errorf("DNS rcode %d", hdr.RCode)
 	}
-	_ = p.SkipAllQuestions()
+	if err := p.SkipAllQuestions(); err != nil {
+		return nil, dt, err
+	}
 
 	var ips []string
 	for {
@@ -162,6 +164,12 @@ func ask(ctx context.Context, dial DialFunc, serverIP, domain string, qtype dnsm
 		}
 		if err != nil {
 			return ips, dt, err
+		}
+		if ah.Type != qtype || ah.Class != dnsmessage.ClassINET {
+			if err := p.SkipAnswer(); err != nil {
+				return nil, dt, err
+			}
+			continue
 		}
 		switch ah.Type {
 		case dnsmessage.TypeA:

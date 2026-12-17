@@ -84,7 +84,7 @@ func lookupSelectedTypes(ctx context.Context, servers []string, name string, typ
 		return res, errors.New("no DNS servers selected")
 	}
 	var lastErr error
-	limit := min(3, max(2, len(servers)))
+	limit := max(2, len(servers))
 	for i := 0; i < limit; i++ {
 		srvIdx := i % len(servers)
 		for _, qtype := range types {
@@ -92,7 +92,13 @@ func lookupSelectedTypes(ctx context.Context, servers []string, name string, typ
 				return res, err
 			}
 			res.attempts++
-			ips, err := ask(ctx, servers[srvIdx], name, qtype, 1700*time.Millisecond)
+			budget := 1700 * time.Millisecond
+			if deadline, ok := ctx.Deadline(); ok {
+				budget = min(budget, time.Until(deadline)/time.Duration((limit-i)*len(types)))
+			}
+			queryCtx, cancel := context.WithTimeout(ctx, budget)
+			ips, err := ask(queryCtx, servers[srvIdx], name, qtype, budget)
+			cancel()
 			if err != nil {
 				if ctx.Err() != nil {
 					return res, ctx.Err()
@@ -153,27 +159,17 @@ func checkTarget(ctx context.Context, c smokeTarget, warpLoc string, lookup look
 		sr.Err = err.Error()
 		return sr
 	}
+	var candidates []string
 	for _, raw := range found.addresses {
 		ip, perr := netip.ParseAddr(raw)
 		if perr != nil || !ip.IsGlobalUnicast() || ip.Zone() != "" {
 			continue
 		}
-		if c.v6Only {
-			if ip.Is6() {
-				sr.Resolved = ip.String()
-				break
-			}
-			continue
-		}
-		if ip.Unmap().Is4() {
-			sr.Resolved = ip.Unmap().String()
-			break
-		}
-		if sr.Resolved == "" {
-			sr.Resolved = ip.String()
+		if !ip.Is4In6() && (!c.v6Only || ip.Is6()) {
+			candidates = append(candidates, ip.String())
 		}
 	}
-	if sr.Resolved == "" {
+	if len(candidates) == 0 {
 		if c.v6Only {
 			sr.Status = "no_aaaa"
 			sr.Detail = "No AAAA"
@@ -183,6 +179,21 @@ func checkTarget(ctx context.Context, c smokeTarget, warpLoc string, lookup look
 		return sr
 	}
 
+	deadline := time.Now().Add(5 * time.Second)
+	var code int
+	var body string
+	var rtt time.Duration
+	var herr error
+	for i, addr := range candidates {
+		sr.Resolved = addr
+		budget := time.Until(deadline) / time.Duration(len(candidates)-i)
+		pCtx, stop := context.WithTimeout(ctx, budget)
+		code, body, rtt, herr = probe(pCtx, c.method, c.url, addr, c.body, budget)
+		stop()
+		if herr == nil || ctx.Err() != nil {
+			break
+		}
+	}
 	if c.host == "gemini.google.com" || c.host == "daily-cloudcode-pa.googleapis.com" {
 		if !dns.IsDirectGoogleIP(sr.Resolved) {
 			sr.ViaSmartDNS = true
@@ -192,9 +203,6 @@ func checkTarget(ctx context.Context, c smokeTarget, warpLoc string, lookup look
 		}
 	}
 
-	pCtx, stop := context.WithTimeout(ctx, 5*time.Second)
-	defer stop()
-	code, body, rtt, herr := probe(pCtx, c.method, c.url, sr.Resolved, c.body, 5*time.Second)
 	sr.Code = code
 	sr.RTTMs = rtt.Milliseconds()
 	sr.Status = HTTPStatus(code)
@@ -253,10 +261,18 @@ func RunSmokeTest(ctx context.Context, acct warp.Account, obf warp.Obfuscation, 
 
 // RunSmokeTestWithIPv6 runs Smoke Test and optionally probes AAAA (IPv6) records for every target.
 func RunSmokeTestWithIPv6(ctx context.Context, acct warp.Account, obf warp.Obfuscation, endpoint string, dnsIPs []string, mtu int, bypassMark uint32, scanIPv6 bool) (warp.TraceMeta, []SmokeResult, error) {
-	servers, err := NormalizeDNS(dnsIPs)
-	if err != nil {
+	return SmokeProfile(ctx, acct, obf, RenderOptions{Endpoint: endpoint, DNS: dnsIPs, MTU: mtu,
+		Keepalive: warp.KeepaliveSec, IPv6: acct.IPv6 != ""}, bypassMark, scanIPv6)
+}
+
+func SmokeProfile(ctx context.Context, acct warp.Account, obf warp.Obfuscation, opts RenderOptions, bypassMark uint32, scanIPv6 bool) (warp.TraceMeta, []SmokeResult, error) {
+	if err := opts.Validate(acct, obf); err != nil {
 		return warp.TraceMeta{}, nil, err
 	}
+	if !opts.IPv6 {
+		acct.IPv6 = ""
+	}
+	servers := opts.DNS
 	dnsAddrs := make([]netip.Addr, len(servers))
 	for i, ip := range servers {
 		dnsAddrs[i] = netip.MustParseAddr(ip)
@@ -265,20 +281,29 @@ func RunSmokeTestWithIPv6(ctx context.Context, acct warp.Account, obf warp.Obfus
 		}
 	}
 	if scanIPv6 && acct.IPv6 == "" {
-		return warp.TraceMeta{}, nil, fmt.Errorf("IPv6 scan requires an IPv6 address on the WARP account")
+		return warp.TraceMeta{}, nil, fmt.Errorf("enable IPv6 in the profile to test IPv6")
 	}
 
 	started := time.Now()
-	tun, err := warp.ConnectTunnel(ctx, acct, obf, endpoint, bypassMark, dnsAddrs, mtu)
+	tun, err := warp.ConnectProfile(ctx, acct, obf, opts.Endpoint, bypassMark, dnsAddrs, opts.MTU, opts.AllowedIPs, opts.Keepalive)
 	if err != nil {
 		return warp.TraceMeta{}, nil, err
 	}
 	connectMS := time.Since(started).Milliseconds()
 	defer tun.Close()
 
-	meta, _, err := tun.FetchTrace(ctx, 5*time.Second)
-	if err != nil {
-		return warp.TraceMeta{}, nil, fmt.Errorf("cdn-cgi/trace failed: %w", err)
+	meta := warp.TraceMeta{Warp: "unknown"}
+	for _, raw := range strings.Split(opts.AllowedIPs, ",") {
+		if netip.MustParsePrefix(strings.TrimSpace(raw)).Contains(netip.MustParseAddr("1.1.1.1")) {
+			meta, _, err = tun.FetchTrace(ctx, 5*time.Second)
+			if err != nil {
+				return warp.TraceMeta{}, nil, fmt.Errorf("cdn-cgi/trace failed: %w", err)
+			}
+			if !meta.Active() {
+				return meta, nil, fmt.Errorf("WARP not active: %s", meta.Warp)
+			}
+			break
+		}
 	}
 	meta.ConnectMS = connectMS
 
@@ -294,7 +319,7 @@ func RunSmokeTestWithIPv6(ctx context.Context, acct warp.Account, obf warp.Obfus
 	}
 
 	dial := tun.Net().DialContext
-	lookup4 := profileLookup(dial, servers, acct.IPv6 != "")
+	lookup4 := profileLookup(dial, servers, opts.IPv6 && !scanIPv6)
 	lookup6 := profileLookupTypes(dial, servers, []dnsmessage.Type{dnsmessage.TypeAAAA})
 	results, err := checkServicesSplit(ctx, meta.Loc, targets, lookup4, lookup6, tun.ProbeHTTPS)
 	return meta, results, err

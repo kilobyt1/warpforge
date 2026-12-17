@@ -219,7 +219,7 @@ pub struct SmokeCheck {
     #[serde(default)]
     pub dns_attempts: i32,
     #[serde(default, deserialize_with = "de_null_default")]
-    pub dns_server: String,
+    pub dns_server: usize,
     #[serde(default)]
     pub via_smart_dns: bool,
     #[serde(default, deserialize_with = "de_null_default")]
@@ -325,6 +325,8 @@ pub fn call_api<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
+    // Once a persistent operation starts, wait for its actual outcome.
+    let persistent = matches!(subcmd, "register" | "save-preview" | "save-providers" | "render");
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to launch {}: {e}", bin.display()))?;
@@ -347,7 +349,9 @@ pub fn call_api<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
         let reason = match child.try_wait() {
             Ok(Some(status)) => break status,
             Err(e) => e.to_string(),
-            Ok(None) if cancel.load(Ordering::Relaxed) => cancelled.to_string(),
+            Ok(None) if !persistent && cancel.load(Ordering::Relaxed) => cancelled.to_string(),
+            Ok(None) if persistent && start.elapsed() >= timeout =>
+                format!("{subcmd}: timeout; check saved files and any .pending recovery key"),
             Ok(None) if start.elapsed() >= timeout => format!("{subcmd}: timeout"),
             Ok(None) => {
                 std::thread::sleep(Duration::from_millis(40));

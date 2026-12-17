@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -67,6 +68,58 @@ func ResolveSavePath(path string, overwrite bool) (string, error) {
 
 // WriteFileAtomic writes data via a temporary file in the same directory before renaming.
 func WriteFileAtomic(path string, data []byte, mode os.FileMode) (err error) {
+	return publish(path, data, mode, true)
+}
+
+func CreatePrivate(path string, data []byte) error {
+	return publish(path, data, 0600, false)
+}
+
+func CheckOutput(path, account string) error {
+	dst, err := ValidatePath(path)
+	if err != nil || strings.TrimSpace(account) == "" {
+		return err
+	}
+	abs, err := filepath.Abs(dst)
+	if err != nil {
+		return err
+	}
+	src, err := filepath.Abs(strings.TrimSpace(account))
+	if err != nil {
+		return err
+	}
+	a, _ := os.Stat(abs)
+	for _, protected := range []string{src, src + ".pending"} {
+		b, _ := os.Stat(protected)
+		if abs == protected || (runtime.GOOS == "windows" && strings.EqualFold(abs, protected)) ||
+			(a != nil && b != nil && os.SameFile(a, b)) {
+			return errors.New("output conflicts with account or recovery file")
+		}
+	}
+	return nil
+}
+
+func SaveConfig(path, account string, overwrite bool, data []byte) (string, error) {
+	if err := CheckOutput(path, account); err != nil {
+		return "", err
+	}
+	for {
+		dest, err := ResolveSavePath(path, overwrite)
+		if err != nil {
+			return "", err
+		}
+		if err := CheckOutput(dest, account); err != nil {
+			return "", err
+		}
+		err = publish(dest, data, 0600, overwrite)
+		if !overwrite && errors.Is(err, fs.ErrExist) {
+			continue
+		}
+		return dest, err
+	}
+}
+
+func publish(path string, data []byte, mode os.FileMode, replace bool) (err error) {
 	clean, err := ValidatePath(path)
 	if err != nil {
 		return err
@@ -96,6 +149,10 @@ func WriteFileAtomic(path string, data []byte, mode os.FileMode) (err error) {
 	}
 	if err = errors.Join(err, f.Close()); err != nil {
 		return err
+	}
+	if !replace {
+		// Publish only if the destination is still free, even across processes.
+		return publishNew(staged, clean)
 	}
 	if err = os.Rename(staged, clean); err != nil {
 		return err

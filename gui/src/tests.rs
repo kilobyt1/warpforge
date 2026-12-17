@@ -31,6 +31,26 @@ fn nil_slices_do_not_discard_providers_or_dns_results() {
 }
 
 #[test]
+fn smoke_accepts_numeric_resolver_and_missing_server() {
+    let response: SmokeResponse = serde_json::from_str(
+        r#"{"checks":[{"status":"ok","dns_server":4},{"status":"dns_error"}]}"#,
+    ).unwrap();
+    assert_eq!(response.checks[0].dns_server, 4);
+    assert_eq!(response.checks[1].dns_server, 0);
+}
+
+#[test]
+fn edits_survive_repeated_settings_changes() {
+    let mut app = WarpForgeApp::initial();
+    app.conf_preview = "# manual edit".into();
+    app.preview_edited = true;
+    app.invalidate_config();
+    app.invalidate_config();
+    assert_eq!(app.previous_edit.as_deref(), Some("# manual edit"));
+    assert!(!app.preview_edited);
+}
+
+#[test]
 fn invalid_inputs_stop_before_registration() {
     let ctx = egui::Context::default();
     let mut app = WarpForgeApp::initial();
@@ -44,6 +64,9 @@ fn invalid_inputs_stop_before_registration() {
     app.spawn_smoke(ctx.clone());
     assert!(app.busy.is_none());
     app.dns_input = "1.1.1.1, 2001:db8::1".into();
+    assert!(!app.valid_dns() && !app.valid_endpoint());
+    app.ipv6 = true;
+    app.endpoint = "192.0.2.1:443".into();
     assert!(app.valid_dns() && app.valid_endpoint());
     app.out_path = " ".into();
     app.spawn_render(ctx, true);

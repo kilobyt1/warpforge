@@ -10,6 +10,7 @@ warp-account.json
 /warpforge-gui.exe
 *.tmp
 *.bak
+*.pending
 
 # Rust / Cargo build outputs
 /gui/target/

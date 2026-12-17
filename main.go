@@ -99,6 +99,23 @@ func main() {
 	}
 
 	reader := bufio.NewReader(os.Stdin)
+	if err := fileutil.CheckOutput(*outPath, *accountPath); err != nil {
+		fatalf("%v", err)
+	}
+	if *samplePerPool < 1 || *samplePerPool > 254 {
+		fatalf("--sample must be in 1..254")
+	}
+	if !*nonInteractive && !flagSet("version") {
+		*awgVersion = promptAWGVersion(reader, *awgVersion)
+	}
+	if (*randomTrailers || *disableCookies) && *awgVersion != "3.1" {
+		fatalf("RandomTrailers and DisableCookies require AWG 3.1")
+	}
+	if (*awg30Random || *cpaVal != "" || *rekeyAfter != "" || *rekeyTimeout != "" ||
+		*rejectAfter != "" || *keepTimeout != "" || *maxHandshakes != "") &&
+		*awgVersion != "3.0" && *awgVersion != "3.1" {
+		fatalf("AWG timing and padding options require AWG 3.0 or 3.1")
+	}
 
 	fmt.Println(tr("=== warpforge: генератор AmneziaWG WARP конфигов ===", "=== warpforge: AmneziaWG WARP Config Generator ==="))
 	if bypassMark == 0 {
@@ -133,16 +150,8 @@ func main() {
 			err,
 		)
 	}
-	if *accountPath != "" {
-		if serr := warp.SaveAccount(*accountPath, acct); serr != nil {
-			fmt.Printf(tr("Предупреждение: не удалось сохранить %s: %v\n", "Warning: failed to save %s: %v\n"), *accountPath, serr)
-		}
-	}
 	fmt.Printf(tr("  Ключи готовы | Адрес: %s | Аккаунт ID: %s\n", "  Keys ready | Address: %s | Account ID: %s\n"), acct.IPv4, acct.ID)
 
-	if !*nonInteractive && !flagSet("version") {
-		*awgVersion = promptAWGVersion(reader, *awgVersion)
-	}
 	obf, err := warp.PresetObfuscationWithInput(*awgVersion, *i1Profile, *i1Input, *awg30Random)
 	if err != nil {
 		fatalf("%s: %v", tr("ошибка параметров AWG", "AWG parameter error"), err)
@@ -237,9 +246,17 @@ func main() {
 	}
 
 	// 3. DNS service grid choice & verification.
-	catalog := dns.LoadProviders(*dnsFile)
+	catalog, err := dns.LoadProvidersChecked(*dnsFile)
+	if err != nil && strings.TrimSpace(*dnsArg) == "" {
+		fatalf("%v", err)
+	}
 	chosenEndpoint, chosenDNS := resolveDNSSelection(ctx, reader, acct, obf, chosenEndpoint, epResults, bypassMark, catalog, *dnsArg, *dnsServiceArg, *dnsProbes, *compareDirect, *scanIPv6, *nonInteractive)
 
+	opts := config.RenderOptions{Endpoint: chosenEndpoint, DNS: chosenDNS, IPv6: *useIPv6,
+		MTU: *mtuVal, Keepalive: *keepaliveVal, AllowedIPs: *allowedIPs}
+	if err := opts.Validate(acct, obf); err != nil {
+		fatalf("%v", err)
+	}
 	// 4. In-memory Smoke Test.
 	if !*noSmoke {
 		fmt.Printf(tr("\n[4/5] Финальная проверка связки (%s + DNS [%s]) в памяти...\n", "\n[4/5] In-memory smoke test (%s + DNS [%s])...\n"), chosenEndpoint, strings.Join(chosenDNS, ", "))
@@ -247,14 +264,19 @@ func main() {
 			fmt.Printf(tr("  Текущая сеть: %s / %s | warp=%s (%dms)\n", "  Current route: %s / %s | warp=%s (%dms)\n"),
 				routeMeta.Loc, routeMeta.Colo, routeMeta.Warp, routeMeta.TraceMS)
 		}
-		meta, checks, err := config.RunSmokeTestWithIPv6(ctx, acct, obf, chosenEndpoint, chosenDNS, *mtuVal, bypassMark, *scanIPv6)
+		meta, checks, err := config.SmokeProfile(ctx, acct, obf, opts, bypassMark, *scanIPv6)
 		if err != nil {
-			fmt.Printf("  [!] Smoke test: %v\n", err)
+			fatalf("Smoke test: %v", err)
 		} else {
 			fmt.Printf("  WARP exit: ip=%s colo=%s loc=%s warp=%s (connect=%dms trace=%dms)\n",
 				meta.ExitIP, meta.Colo, meta.Loc, meta.Warp, meta.ConnectMS, meta.TraceMS)
+			reachable := false
 			for _, c := range checks {
 				printSmokeRow(c)
+				reachable = reachable || c.Code > 0
+			}
+			if !reachable {
+				fatalf("No smoke target reachable; use --no-smoke to export without testing")
 			}
 		}
 	} else {
@@ -262,20 +284,10 @@ func main() {
 	}
 
 	// 5. Save .conf without overwriting existing profiles unless --overwrite is specified.
-	cfgText := config.RenderAmneziaWG(acct, obf, config.RenderOptions{
-		Endpoint:   chosenEndpoint,
-		DNS:        chosenDNS,
-		IPv6:       *useIPv6,
-		MTU:        *mtuVal,
-		Keepalive:  *keepaliveVal,
-		AllowedIPs: *allowedIPs,
-	})
-	savedPath, err := fileutil.ResolveSavePath(*outPath, *overwrite)
+	cfgText := config.RenderAmneziaWG(acct, obf, opts)
+	savedPath, err := fileutil.SaveConfig(*outPath, *accountPath, *overwrite, []byte(cfgText))
 	if err != nil {
-		fatalf("%s %s: %v", tr("некорректный путь", "invalid output path"), *outPath, err)
-	}
-	if err := fileutil.WriteFileAtomic(savedPath, []byte(cfgText), 0600); err != nil {
-		fatalf("%s %s: %v", tr("ошибка записи", "failed to write"), savedPath, err)
+		fatalf("%s %s: %v", tr("ошибка записи", "failed to write"), *outPath, err)
 	}
 	fmt.Printf(tr("\n[5/5] Конфиг сохранён: %s\n", "\n[5/5] Config saved: %s\n"), savedPath)
 	fmt.Printf("      AWG %s | Endpoint: %s | DNS: %s\n", obf.Version, chosenEndpoint, strings.Join(chosenDNS, ", "))

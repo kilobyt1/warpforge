@@ -134,7 +134,7 @@ func printServiceTables(services []dns.ServiceResult) []dns.ServiceResult {
 
 		fmt.Printf("\n--- %s ---\n", cat)
 		for _, s := range group {
-			totalNodes := len(s.HealthyIPs) + len(s.DeadIPs)
+			totalNodes := len(s.HealthyIPs) + len(s.DeadIPs) + len(s.HealthyV6IPs) + len(s.DeadV6IPs)
 			if cat == dns.CatUnavailable {
 				fmt.Printf(tr("  [-] %-18s | живых: 0/%d | %s\n", "  [-] %-18s | healthy: 0/%d | %s\n"), s.Label, totalNodes, strings.Join(s.Tags, ", "))
 				continue
@@ -148,7 +148,7 @@ func printServiceTables(services []dns.ServiceResult) []dns.ServiceResult {
 			fmt.Printf(tr("  [%2d] %-18s | узлов: %d/%d | web=%4dms | stab=%-15s | exit=%-9s | %s\n", "  [%2d] %-18s | nodes: %d/%d | web=%4dms | stab=%-15s | exit=%-9s | %s\n"),
 				idx,
 				s.Label,
-				len(s.HealthyIPs),
+				len(s.HealthyIPs)+len(s.HealthyV6IPs),
 				totalNodes,
 				s.AvgWebLatency.Milliseconds(),
 				stab,

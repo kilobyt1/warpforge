@@ -43,6 +43,56 @@ func NormalizeDNS(raw []string) ([]string, error) {
 	return out, nil
 }
 
+func (o *RenderOptions) Validate(acct warp.Account, obf warp.Obfuscation) error {
+	ep, err := netip.ParseAddrPort(o.Endpoint)
+	if err != nil || ep.Port() == 0 || !ep.Addr().Is4() || !ep.Addr().IsGlobalUnicast() {
+		return fmt.Errorf("expected IPv4 endpoint with a nonzero port")
+	}
+	if o.MTU < 576 || o.MTU > 1500 || (o.IPv6 && o.MTU < 1280) || o.Keepalive < 0 || o.Keepalive > 65535 {
+		return fmt.Errorf("invalid MTU or keepalive")
+	}
+	if o.IPv6 {
+		ip, err := netip.ParseAddr(strings.Split(acct.IPv6, "/")[0])
+		if err != nil || !ip.Is6() || ip.Is4In6() || !ip.IsGlobalUnicast() {
+			return fmt.Errorf("IPv6 unavailable on WARP account")
+		}
+	}
+	o.DNS, err = NormalizeDNS(o.DNS)
+	if err != nil {
+		return err
+	}
+	for _, s := range o.DNS {
+		if !o.IPv6 && netip.MustParseAddr(s).Is6() {
+			return fmt.Errorf("IPv6 DNS requires IPv6 enabled")
+		}
+	}
+	if strings.TrimSpace(o.AllowedIPs) == "" {
+		o.AllowedIPs = "0.0.0.0/0"
+		if o.IPv6 {
+			o.AllowedIPs += ", ::/0"
+		}
+	}
+	routes := strings.Split(o.AllowedIPs, ",")
+	for i, raw := range routes {
+		p, err := netip.ParsePrefix(strings.TrimSpace(raw))
+		if err != nil || p.Addr().Is4In6() || (p.Addr().Is6() && !o.IPv6) {
+			return fmt.Errorf("invalid or disabled AllowedIPs route %q", raw)
+		}
+		routes[i] = p.Masked().String()
+	}
+	o.AllowedIPs = strings.Join(routes, ", ")
+	if obf.Jmin > obf.Jmax || obf.AWG31 != (obf.Version == "3.1") ||
+		obf.AWG30 != (obf.Version == "3.0" || obf.Version == "3.1") {
+		return fmt.Errorf("incompatible AWG settings")
+	}
+	for _, s := range []string{obf.I1, obf.I2, obf.ContentPadding, obf.RekeyAfterTime, obf.RekeyTimeout, obf.RejectAfterTime, obf.KeepaliveTimeout, obf.MaxHandshakeAttempts} {
+		if strings.ContainsAny(s, "\r\n") {
+			return fmt.Errorf("AWG values must fit on one line")
+		}
+	}
+	return nil
+}
+
 // RenderAmneziaWG builds a clean AmneziaWG configuration file across 1.5 / 2.0 / 3.0 / 3.1.
 func RenderAmneziaWG(acct warp.Account, obf warp.Obfuscation, opts RenderOptions) string {
 	mtu := opts.MTU

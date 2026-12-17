@@ -7,6 +7,24 @@ import (
 	"warpforge/internal/warp"
 )
 
+func TestInvalidProfile(t *testing.T) {
+	base := RenderOptions{Endpoint: "192.0.2.1:443", MTU: 1280, DNS: []string{"1.1.1.1"}}
+	for _, change := range []func(*RenderOptions){
+		func(o *RenderOptions) { o.IPv6 = true },
+		func(o *RenderOptions) { o.DNS = []string{"2001:db8::1"} },
+		func(o *RenderOptions) { o.AllowedIPs = "::/0" },
+		func(o *RenderOptions) { o.AllowedIPs = "192.0.2.1/33" },
+		func(o *RenderOptions) { o.Endpoint = "[2001:db8::1]:443" },
+		func(o *RenderOptions) { o.Keepalive = 70000 },
+	} {
+		opts := base
+		change(&opts)
+		if err := opts.Validate(warp.Account{}, warp.Obfuscation{Version: "2.0"}); err == nil {
+			t.Fatalf("accepted invalid profile: %+v", opts)
+		}
+	}
+}
+
 func TestRenderAmneziaWGVersions(t *testing.T) {
 	acct := warp.Account{
 		PrivateKey:    "PRIVKEY=",

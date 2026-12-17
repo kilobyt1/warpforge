@@ -91,6 +91,7 @@ pub(crate) struct WarpForgeApp {
     pub(crate) smoke: Option<SmokeResponse>,
     pub(crate) conf_preview: String,
     pub(crate) preview_edited: bool,
+    pub(crate) previous_edit: Option<String>,
 }
 
 impl WarpForgeApp {
@@ -165,6 +166,7 @@ impl WarpForgeApp {
             smoke: None,
             conf_preview: String::new(),
             preview_edited: false,
+            previous_edit: None,
         }
     }
 
@@ -363,6 +365,13 @@ impl WarpForgeApp {
                     Err(e) => return TaskResult::Register(Err(e)),
                 }
             };
+            if reuse && cancel.load(Ordering::Relaxed) {
+                return TaskResult::Register(Err(if lang == Lang::Ru {
+                    "Задача отменена. Аккаунт уже подготовлен.".into()
+                } else {
+                    "Task cancelled. Account already prepared.".into()
+                }));
+            }
             action(cancel, account)
         });
     }
@@ -377,19 +386,20 @@ impl WarpForgeApp {
         self.endpoint
             .trim()
             .parse::<SocketAddr>()
-            .is_ok_and(|addr| addr.port() != 0)
+            .is_ok_and(|addr| addr.port() != 0 && addr.is_ipv4() && usable_ip(addr.ip()))
             || self.fail(
-                "Укажите Endpoint в формате IP:порт или [IPv6]:порт.",
-                "Enter an endpoint as IP:port or [IPv6]:port.",
+                "Укажите Endpoint в формате IPv4:порт.",
+                "Enter an IPv4:port endpoint.",
             )
     }
 
     pub(crate) fn valid_dns(&mut self) -> bool {
         let dns = self.parsed_dns();
-        (!dns.is_empty() && dns.iter().all(|ip| ip.parse::<IpAddr>().is_ok()))
+        (!dns.is_empty() && dns.iter().all(|ip| ip.parse::<IpAddr>()
+            .is_ok_and(|addr| usable_ip(addr) && (addr.is_ipv4() || self.ipv6))))
             || self.fail(
-                "DNS: укажите корректные IP-адреса.",
-                "DNS: enter valid IP addresses.",
+                "Проверьте адреса DNS. Для IPv6 DNS включите IPv6.",
+                "Check DNS addresses. IPv6 DNS requires IPv6 enabled.",
             )
     }
 
@@ -420,6 +430,9 @@ impl WarpForgeApp {
     }
 
     pub(crate) fn invalidate_config(&mut self) {
+        if self.preview_edited && !self.conf_preview.is_empty() {
+            self.previous_edit = Some(std::mem::take(&mut self.conf_preview));
+        }
         self.conf_preview.clear();
         self.preview_edited = false;
         self.smoke = None;
@@ -561,9 +574,8 @@ impl WarpForgeApp {
         struct Req {
             account: Account,
             obfuscation: Obfuscation,
-            endpoint: String,
-            dns: Vec<String>,
-            mtu: i32,
+            #[serde(flatten)]
+            options: RenderOptions,
             scan_ipv6: bool,
             bypass_mark: String,
         }
@@ -571,9 +583,7 @@ impl WarpForgeApp {
         self.smoke = None;
         let mark = self.effective_bypass_mark();
         let obf = self.obf.clone();
-        let endpoint = self.endpoint.trim().to_string();
-        let dns = self.parsed_dns();
-        let mtu = self.mtu;
+        let options = self.render_options();
         let scan_ipv6 = self.scan_ipv6;
         let lang_code = self.lang.code().to_string();
         self.tab = RightTab::Smoke;
@@ -590,9 +600,7 @@ impl WarpForgeApp {
                 Some(&Req {
                     account: acct,
                     obfuscation: obf,
-                    endpoint,
-                    dns,
-                    mtu,
+                    options,
                     scan_ipv6,
                     bypass_mark: mark,
                 }),
@@ -607,10 +615,12 @@ impl WarpForgeApp {
             obfuscation: Obfuscation,
             options: RenderOptions,
             out_path: String,
+            account_path: String,
             overwrite: bool,
         }
         #[derive(Serialize)]
         struct SavePreviewReq {
+            account_path: String,
             out_path: String,
             text: String,
             overwrite: bool,
@@ -653,6 +663,7 @@ impl WarpForgeApp {
             return;
         }
         let lang_code = self.lang.code().to_string();
+        let account_path = self.account_path.trim().to_string();
         if save_to_disk && self.preview_edited {
             if self.conf_preview.trim().is_empty() {
                 self.fail("Предпросмотр пуст.", "The preview is empty.");
@@ -666,6 +677,7 @@ impl WarpForgeApp {
                     "save-preview",
                     &lang_code,
                     Some(&SavePreviewReq {
+                        account_path,
                         out_path,
                         text,
                         overwrite,
@@ -691,6 +703,7 @@ impl WarpForgeApp {
                     obfuscation: obf,
                     options,
                     out_path,
+                    account_path,
                     overwrite,
                 }),
             );
@@ -920,6 +933,9 @@ impl WarpForgeApp {
                     self.busy = None;
                     self.is_error = false;
                     if !saved {
+                        if self.preview_edited {
+                            self.previous_edit = Some(std::mem::take(&mut self.conf_preview));
+                        }
                         self.preview_edited = false;
                     }
                     self.conf_preview = conf;
@@ -982,13 +998,18 @@ impl eframe::App for WarpForgeApp {
         let options = self.render_options();
         let obf = self.obf.clone();
         let mark = self.effective_bypass_mark();
+        let scan = (self.scan_ipv6, self.compare_direct, self.dns_probes, self.selected_service.clone());
+        let sampling = (self.sample_per_pool, self.workers, self.all_ports);
         self.draw_top_bar(ui);
 
         egui::Panel::bottom("status_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 if let Some(b) = &self.busy {
                     ui.spinner();
-                    if ui.button(self.t("Отмена", "Cancel")).clicked() {
+                    if self.cancel.load(Ordering::Relaxed) {
+                        ui.label(self.t("Завершение текущей операции…", "Finishing current operation…"));
+                    } else if ui.button(self.t("Отмена", "Cancel"))
+                        .on_hover_text(self.t("Начатая запись или регистрация завершится.", "An ongoing write or registration will finish.")).clicked() {
                         self.cancel.store(true, Ordering::Relaxed);
                     }
                     ui.label(b);
@@ -1002,6 +1023,15 @@ impl eframe::App for WarpForgeApp {
 
         self.draw_left_settings(ui);
         self.draw_right_panel(ui);
+        if scan.0 != self.scan_ipv6 {
+            self.smoke = None;
+        }
+        if scan != (self.scan_ipv6, self.compare_direct, self.dns_probes, self.selected_service.clone()) {
+            self.services.clear();
+        }
+        if sampling != (self.sample_per_pool, self.workers, self.all_ports) {
+            self.endpoints.clear();
+        }
         if self.obf != obf || self.effective_bypass_mark() != mark {
             self.clear_scans();
         } else if options != self.render_options() {
@@ -1010,6 +1040,13 @@ impl eframe::App for WarpForgeApp {
             }
             self.invalidate_config();
         }
+    }
+}
+
+fn usable_ip(ip: IpAddr) -> bool {
+    !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() && match ip {
+        IpAddr::V4(v) => !v.is_link_local() && !v.is_broadcast(),
+        IpAddr::V6(v) => !v.is_unicast_link_local() && v.to_ipv4_mapped().is_none(),
     }
 }
 

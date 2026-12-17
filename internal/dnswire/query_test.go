@@ -33,6 +33,10 @@ func buildDNSReply(req []byte, truncated bool, ip [4]byte) ([]byte, error) {
 	_ = b.Question(q)
 	if !truncated {
 		_ = b.StartAnswers()
+		_ = b.AAAAResource(
+			dnsmessage.ResourceHeader{Name: q.Name, Class: dnsmessage.ClassINET, TTL: 60},
+			dnsmessage.AAAAResource{AAAA: [16]byte{0x20, 1}},
+		)
 		_ = b.AResource(
 			dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
 			dnsmessage.AResource{A: ip},

@@ -33,7 +33,8 @@ func runAPI(ctx context.Context, args []string) int {
 	case "env":
 		providers, err := dns.LoadProvidersChecked("")
 		if err != nil {
-			providers = dns.LoadProviders("")
+			writeJSON(apiError{Error: err.Error()})
+			return 1
 		}
 		if providers == nil {
 			providers = make([]dns.ProviderSpec, 0)
@@ -154,12 +155,6 @@ func runAPI(ctx context.Context, args []string) int {
 			writeJSON(apiError{Error: err.Error()})
 			return 1
 		}
-		if req.AccountPath != "" {
-			if err := warp.SaveAccount(req.AccountPath, acct); err != nil {
-				writeJSON(apiError{Error: err.Error()})
-				return 1
-			}
-		}
 		writeJSON(acct)
 		return 0
 
@@ -273,7 +268,11 @@ func runAPI(ctx context.Context, args []string) int {
 		}
 		catalog := req.Providers
 		if len(catalog) == 0 {
-			catalog = dns.LoadProviders("")
+			catalog, err = dns.LoadProvidersChecked("")
+			if err != nil {
+				writeJSON(apiError{Error: err.Error()})
+				return 1
+			}
 		}
 		var providers []dns.ProviderSpec
 		if len(req.ServiceKeys) > 0 {
@@ -282,8 +281,17 @@ func runAPI(ctx context.Context, args []string) int {
 					providers = nil
 					break
 				}
-				if p, ok := dns.FindProviderIn(catalog, k); ok {
-					providers = append(providers, p)
+				found := false
+				for _, p := range catalog {
+					if strings.EqualFold(p.Key, k) {
+						providers = append(providers, p)
+						found = true
+						break
+					}
+				}
+				if !found {
+					writeJSON(apiError{Error: "unknown DNS service: " + k})
+					return 1
 				}
 			}
 		}
@@ -346,7 +354,7 @@ func runAPI(ctx context.Context, args []string) int {
 				DeadIPs:      nonNilStrings(s.DeadIPs),
 				HealthyV6IPs: nonNilStrings(s.HealthyV6IPs),
 				DeadV6IPs:    nonNilStrings(s.DeadV6IPs),
-				TotalNodes:   len(s.HealthyIPs) + len(s.DeadIPs),
+				TotalNodes:   len(s.HealthyIPs) + len(s.DeadIPs) + len(s.HealthyV6IPs) + len(s.DeadV6IPs),
 				WebMs:        s.AvgWebLatency.Milliseconds(),
 				HTTPSMs:      s.AvgHTTPSLatency.Milliseconds(),
 				StabOK:       s.StabilityOK,
@@ -371,11 +379,9 @@ func runAPI(ctx context.Context, args []string) int {
 		var req struct {
 			Account     warp.Account     `json:"account"`
 			Obfuscation warp.Obfuscation `json:"obfuscation"`
-			Endpoint    string           `json:"endpoint"`
-			DNS         []string         `json:"dns"`
-			MTU         int              `json:"mtu"`
-			ScanIPv6    bool             `json:"scan_ipv6"`
-			BypassMark  string           `json:"bypass_mark"`
+			config.RenderOptions
+			ScanIPv6   bool   `json:"scan_ipv6"`
+			BypassMark string `json:"bypass_mark"`
 		}
 		if err := json.Unmarshal(raw, &req); err != nil {
 			writeJSON(apiError{Error: err.Error()})
@@ -386,7 +392,7 @@ func runAPI(ctx context.Context, args []string) int {
 			writeJSON(apiError{Error: err.Error()})
 			return 1
 		}
-		meta, checks, err := config.RunSmokeTestWithIPv6(ctx, req.Account, req.Obfuscation, req.Endpoint, req.DNS, req.MTU, mark, req.ScanIPv6)
+		meta, checks, err := config.SmokeProfile(ctx, req.Account, req.Obfuscation, req.RenderOptions, mark, req.ScanIPv6)
 		if err != nil {
 			writeJSON(apiError{Error: err.Error()})
 			return 1
@@ -414,6 +420,7 @@ func runAPI(ctx context.Context, args []string) int {
 			Account     warp.Account         `json:"account"`
 			Obfuscation warp.Obfuscation     `json:"obfuscation"`
 			Options     config.RenderOptions `json:"options"`
+			AccountPath string               `json:"account_path"`
 			OutPath     string               `json:"out_path"`
 			Overwrite   bool                 `json:"overwrite"`
 		}
@@ -421,15 +428,15 @@ func runAPI(ctx context.Context, args []string) int {
 			writeJSON(apiError{Error: err.Error()})
 			return 1
 		}
+		if err := req.Options.Validate(req.Account, req.Obfuscation); err != nil {
+			writeJSON(apiError{Error: err.Error()})
+			return 1
+		}
 		text := config.RenderAmneziaWG(req.Account, req.Obfuscation, req.Options)
 		savedPath := ""
 		if strings.TrimSpace(req.OutPath) != "" {
-			savedPath, err = fileutil.ResolveSavePath(req.OutPath, req.Overwrite)
+			savedPath, err = fileutil.SaveConfig(req.OutPath, req.AccountPath, req.Overwrite, []byte(text))
 			if err != nil {
-				writeJSON(apiError{Error: err.Error()})
-				return 1
-			}
-			if err := fileutil.WriteFileAtomic(savedPath, []byte(text), 0600); err != nil {
 				writeJSON(apiError{Error: err.Error()})
 				return 1
 			}
@@ -444,9 +451,10 @@ func runAPI(ctx context.Context, args []string) int {
 			return 1
 		}
 		var req struct {
-			OutPath   string `json:"out_path"`
-			Text      string `json:"text"`
-			Overwrite bool   `json:"overwrite"`
+			OutPath     string `json:"out_path"`
+			Text        string `json:"text"`
+			AccountPath string `json:"account_path"`
+			Overwrite   bool   `json:"overwrite"`
 		}
 		if err := json.Unmarshal(raw, &req); err != nil {
 			writeJSON(apiError{Error: err.Error()})
@@ -456,12 +464,8 @@ func runAPI(ctx context.Context, args []string) int {
 			writeJSON(apiError{Error: "preview text is empty"})
 			return 1
 		}
-		savedPath, err := fileutil.ResolveSavePath(req.OutPath, req.Overwrite)
+		savedPath, err := fileutil.SaveConfig(req.OutPath, req.AccountPath, req.Overwrite, []byte(req.Text))
 		if err != nil {
-			writeJSON(apiError{Error: err.Error()})
-			return 1
-		}
-		if err := fileutil.WriteFileAtomic(savedPath, []byte(req.Text), 0600); err != nil {
 			writeJSON(apiError{Error: err.Error()})
 			return 1
 		}

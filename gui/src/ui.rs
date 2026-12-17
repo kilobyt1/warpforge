@@ -652,6 +652,21 @@ impl WarpForgeApp {
                 RightTab::Dns => self.draw_dns_tab(ui),
                 RightTab::Smoke => self.draw_smoke_tab(ui, ctx, is_busy),
                 RightTab::Preview => {
+                    if self.previous_edit.is_some() {
+                        ui.label(self.t("Есть ручные правки из предыдущей версии. Проверьте ключ и настройки перед сохранением.",
+                            "Previous manual edits available. Check key and settings before saving."));
+                        if ui.button(self.t("Восстановить правки", "Restore edits")).clicked() {
+                            let old = self.previous_edit.take().unwrap();
+                            if self.preview_edited {
+                                self.previous_edit = Some(std::mem::take(&mut self.conf_preview));
+                            }
+                            self.conf_preview = old;
+                            self.preview_edited = true;
+                        }
+                        if ui.button(self.t("Удалить резервную копию", "Discard backup")).clicked() {
+                            self.previous_edit = None;
+                        }
+                    }
                     if self.conf_preview.is_empty() && !self.preview_edited {
                         ui.label(self.t(
                             "Нажмите «Предпросмотр .conf» или «Сохранить .conf» сверху.",
@@ -758,7 +773,7 @@ impl WarpForgeApp {
                         ui.label(format!(
                             "{}: {}/{}",
                             lbl_nodes,
-                            svc.healthy_ips.len(),
+                            svc.healthy_ips.len() + svc.healthy_v6_ips.len(),
                             svc.total_nodes
                         ));
                         ui.label(format!("web={}ms", svc.web_ms));
@@ -956,8 +971,8 @@ impl WarpForgeApp {
                                     format!("{}ms", c.dns_ms)
                                 };
                                 let resp = ui.label(dns_text);
-                                if !c.dns_server.is_empty() {
-                                    resp.on_hover_text(format!("DNS: {}", c.dns_server));
+                                if c.dns_server > 0 {
+                                    resp.on_hover_text(format!("DNS #{}", c.dns_server));
                                 }
                             } else {
                                 ui.label("-");
